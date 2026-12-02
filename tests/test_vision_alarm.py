@@ -14,6 +14,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from vision_alarm.alarm.serial_alarm import SerialAlarmController
+from vision_alarm.camera.hk_camera import HKCamera
 from vision_alarm.camera.mock_camera import MockCamera
 from vision_alarm.detector.convert_dataset import read_annotations
 from vision_alarm.detector.yolo_detector import MockDetector
@@ -81,6 +82,11 @@ class TestVisionAlarm(unittest.TestCase):
         finally:
             cam.close()
             alarm.close()
+
+    def test_hk_camera_exposes_callback_and_active_modes(self):
+        self.assertTrue(callable(getattr(HKCamera, "register_image_callback", None)))
+        self.assertTrue(callable(getattr(HKCamera, "get_frame_bgr", None)))
+        self.assertTrue(callable(getattr(HKCamera, "_decode_frame_bgr", None)))
 
 
 if __name__ == "__main__":

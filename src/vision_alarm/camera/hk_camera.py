@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
-from ctypes import POINTER, byref, c_ubyte, cast, cdll, memset
-from typing import Optional
+from ctypes import POINTER, WINFUNCTYPE, byref, c_ubyte, c_void_p, cast, cdll, memset
+from typing import Callable, Optional
 
 PIXEL_MONO8 = 17301505
 PIXEL_BAYER_GB8 = 17301514
@@ -46,6 +46,7 @@ class HKCamera:
         self._mvs = mvs
         self.camera = None
         self._grabbing = False
+        self._callback_ref = None
         device_list = self.enum_devices(mvs)
         target_idx = self._find_device_index(mvs, device_list, camera_idx, camera_ip)
         self._open_camera(mvs, device_list, target_idx)
@@ -117,10 +118,53 @@ class HKCamera:
             raise HKCameraError(f"打开设备失败: ret[0x{ret:x}]")
         self.camera = cam
 
-    def get_frame_bgr(self, timeout_ms: int = 1000):
-        """Acquire a frame via GetImageBuffer, convert to OpenCV BGR, and always free buffer."""
+    def _decode_frame_bgr(self, buf_ptr, width: int, height: int, pixel_type: int):
+        """Copy raw SDK image buffer and convert Mono8/BayerGB8/RGB8/YUV422 to OpenCV BGR."""
         import cv2
 
+        if pixel_type in (PIXEL_MONO8, PIXEL_BAYER_GB8):
+            buf_len = width * height
+            buf = (c_ubyte * buf_len)()
+            cdll.msvcrt.memcpy(byref(buf), buf_ptr, buf_len)
+            arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((height, width))
+            if pixel_type == PIXEL_MONO8:
+                return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            return cv2.cvtColor(arr, cv2.COLOR_BAYER_GB2BGR)
+        if pixel_type == PIXEL_RGB8:
+            buf_len = width * height * 3
+            buf = (c_ubyte * buf_len)()
+            cdll.msvcrt.memcpy(byref(buf), buf_ptr, buf_len)
+            arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((height, width, 3))
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        if pixel_type == PIXEL_YUV422:
+            buf_len = width * height * 2
+            buf = (c_ubyte * buf_len)()
+            cdll.msvcrt.memcpy(byref(buf), buf_ptr, buf_len)
+            arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((height, width, 2))
+            return cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_Y422)
+        return None
+
+    def register_image_callback(self, on_frame: Callable[[object], None]) -> None:
+        """Register push-mode WINFUNCTYPE callback; keep strong ref to prevent GC segfault."""
+        mvs = self._mvs
+        frame_info_ptr = POINTER(mvs.MV_FRAME_OUT_INFO_EX)
+        data_ptr = POINTER(c_ubyte)
+        cb_type = WINFUNCTYPE(None, data_ptr, frame_info_ptr, c_void_p)
+
+        def _callback(p_data, p_frame_info, _p_user):
+            info = cast(p_frame_info, POINTER(mvs.MV_FRAME_OUT_INFO_EX)).contents
+            frame = self._decode_frame_bgr(p_data, info.nWidth, info.nHeight, info.enPixelType)
+            if frame is not None:
+                on_frame(frame)
+
+        # Keep reference on instance so Python GC does not collect the C callback trampoline.
+        self._callback_ref = cb_type(_callback)
+        ret = self.camera.MV_CC_RegisterImageCallBackEx(self._callback_ref, None)
+        if ret != 0:
+            raise HKCameraError(f"注册图像回调失败: ret[0x{ret:x}]")
+
+    def get_frame_bgr(self, timeout_ms: int = 1000):
+        """Acquire a frame via GetImageBuffer, convert to OpenCV BGR, and always free buffer."""
         mvs = self._mvs
         st_out = mvs.MV_FRAME_OUT()
         memset(byref(st_out), 0, mvs.sizeof(st_out))
@@ -130,28 +174,7 @@ class HKCamera:
 
         try:
             info = st_out.stFrameInfo
-            w, h, px = info.nWidth, info.nHeight, info.enPixelType
-            if px in (PIXEL_MONO8, PIXEL_BAYER_GB8):
-                buf_len = w * h
-                buf = (c_ubyte * buf_len)()
-                cdll.msvcrt.memcpy(byref(buf), st_out.pBufAddr, buf_len)
-                arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((h, w))
-                if px == PIXEL_MONO8:
-                    return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-                return cv2.cvtColor(arr, cv2.COLOR_BAYER_GB2BGR)
-            if px == PIXEL_RGB8:
-                buf_len = w * h * 3
-                buf = (c_ubyte * buf_len)()
-                cdll.msvcrt.memcpy(byref(buf), st_out.pBufAddr, buf_len)
-                arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((h, w, 3))
-                return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            if px == PIXEL_YUV422:
-                buf_len = w * h * 2
-                buf = (c_ubyte * buf_len)()
-                cdll.msvcrt.memcpy(byref(buf), st_out.pBufAddr, buf_len)
-                arr = self._np.frombuffer(buf, count=buf_len, dtype=self._np.uint8).reshape((h, w, 2))
-                return cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_Y422)
-            return None
+            return self._decode_frame_bgr(st_out.pBufAddr, info.nWidth, info.nHeight, info.enPixelType)
         finally:
             # Always release SDK internal buffer node to avoid frame lockups / leaks.
             self.camera.MV_CC_FreeImageBuffer(st_out)
